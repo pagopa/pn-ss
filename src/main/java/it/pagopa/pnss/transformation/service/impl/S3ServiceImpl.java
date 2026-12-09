@@ -5,6 +5,7 @@ import lombok.CustomLog;
 import org.apache.commons.codec.binary.Base64;
 import org.apache.commons.codec.digest.DigestUtils;
 import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import reactor.core.publisher.Mono;
 import reactor.util.retry.RetryBackoffSpec;
@@ -31,6 +32,7 @@ public class S3ServiceImpl implements S3Service {
     private final S3AsyncClient s3AsyncClient;
     private final S3Presigner s3Presigner;
     private final RetryBackoffSpec s3RetryStrategy;
+    private static final String IF_NONE_MATCH_HEADER = "If-None-Match";
     private final Predicate<Throwable> isRestoreAlreadyInProgress = throwable -> (throwable instanceof AwsServiceException) && ((AwsServiceException) throwable).awsErrorDetails().errorCode().equalsIgnoreCase("RestoreAlreadyInProgress");
 
 
@@ -67,6 +69,25 @@ public class S3ServiceImpl implements S3Service {
     @Override
     public Mono<PutObjectResponse> putObject(String key, byte[] fileBytes, String contentType, String bucketName) {
         return putObject(key, fileBytes, contentType, bucketName, null);
+    }
+
+    @Override
+    public Mono<PutObjectResponse> putObjectIfAbsent(String key, byte[] fileBytes, String contentType, String bucketName) {
+        log.debug(CLIENT_METHOD_INVOCATION_WITH_ARGS, PUT_OBJECT_IF_ABSENT, Stream.of(key, contentType, bucketName).toList());
+        return Mono.fromCallable(() -> new String(Base64.encodeBase64(DigestUtils.md5(fileBytes))))
+                   .flatMap(contentMD5 -> Mono.fromCompletionStage(s3AsyncClient.putObject(builder -> builder.key(key)
+                                                                                                             .contentMD5(contentMD5)
+                                                                                                             .contentType(contentType)
+                                                                                                             .bucket(bucketName)
+                                                                                                             .overrideConfiguration(config -> config.putHeader(IF_NONE_MATCH_HEADER, "*")),
+                                                                                           AsyncRequestBody.fromBytes(fileBytes))))
+                   .doOnNext(putObjectResponse -> log.info(CLIENT_METHOD_RETURN, PUT_OBJECT_IF_ABSENT, putObjectResponse))
+                   .retryWhen(s3RetryStrategy)
+                   .doOnError(throwable -> !isPreconditionFailed(throwable), throwable -> log.error(CLIENT_METHOD_RETURN_WITH_ERROR, PUT_OBJECT_IF_ABSENT, throwable, throwable.getMessage()));
+    }
+
+    public static boolean isPreconditionFailed(Throwable throwable) {
+        return throwable instanceof S3Exception s3Exception && s3Exception.statusCode() == HttpStatus.PRECONDITION_FAILED.value();
     }
 
     @Override

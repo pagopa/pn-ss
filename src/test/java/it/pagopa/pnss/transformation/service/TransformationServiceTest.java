@@ -171,7 +171,7 @@ class TransformationServiceTest {
         //THEN
         StepVerifier.create(testMono).verifyComplete();
         verify(s3Service).getObject(FILE_KEY, sourceBucket);
-        verify(s3Service).putObject(eq(FILE_KEY), any(), eq(contentType), eq(pnSsConfig.getBucket().getHotName()));
+        verify(s3Service).putObjectIfAbsent(eq(FILE_KEY), any(), eq(contentType), eq(pnSsConfig.getBucket().getHotName()));
     }
 
     // Tutte le trasformazioni sono applicate, ma il file è già presente nel bucket finale.
@@ -197,7 +197,54 @@ class TransformationServiceTest {
         //THEN
         StepVerifier.create(testMono).verifyComplete();
         verify(s3Service, never()).getObject(anyString(), anyString());
-        verify(s3Service, never()).putObject(anyString(), any(), anyString(), anyString());
+        verify(s3Service, never()).putObjectIfAbsent(anyString(), any(), anyString(), anyString());
+    }
+
+    @Test
+    void handleEvent_AllTransformationsApplied_ConcurrentUpload_Ok() {
+        //GIVEN
+        String sourceBucket = pnSsConfig.getBucket().getStageName();
+        String contentType = "application/pdf";
+        String lastTransformation = DUMMY;
+        S3EventNotificationMessage record = createS3Event(OBJECT_TAGGING_PUT_EVENT);
+
+        Tag tag = Tag.builder().key("Transformation-" + lastTransformation).value("OK").build();
+        s3TestClient.putObjectTagging(builder -> builder.key(FILE_KEY).bucket(sourceBucket).tagging(Tagging.builder().tagSet(tag).build()));
+
+        S3Exception preconditionFailed = (S3Exception) S3Exception.builder().statusCode(412).message("PreconditionFailed").build();
+        doReturn(Mono.error(preconditionFailed)).when(s3Service).putObjectIfAbsent(eq(FILE_KEY), any(), eq(contentType), eq(pnSsConfig.getBucket().getHotName()));
+
+        //WHEN
+        mockGetDocument(contentType, STAGED, List.of(SIGN_AND_TIMEMARK, lastTransformation));
+        var testMono = transformationService.handleS3Event(record);
+
+        //THEN
+        StepVerifier.create(testMono).verifyComplete();
+        verify(s3Service).putObjectIfAbsent(eq(FILE_KEY), any(), eq(contentType), eq(pnSsConfig.getBucket().getHotName()));
+        verify(s3Service).deleteObjectVersions(eq(FILE_KEY), eq(sourceBucket), any());
+    }
+
+    @Test
+    void handleEvent_AllTransformationsApplied_UploadError_Ko() {
+        //GIVEN
+        String sourceBucket = pnSsConfig.getBucket().getStageName();
+        String contentType = "application/pdf";
+        String lastTransformation = DUMMY;
+        S3EventNotificationMessage record = createS3Event(OBJECT_TAGGING_PUT_EVENT);
+
+        Tag tag = Tag.builder().key("Transformation-" + lastTransformation).value("OK").build();
+        s3TestClient.putObjectTagging(builder -> builder.key(FILE_KEY).bucket(sourceBucket).tagging(Tagging.builder().tagSet(tag).build()));
+
+        S3Exception conflict = (S3Exception) S3Exception.builder().statusCode(409).message("ConditionalRequestConflict").build();
+        doReturn(Mono.error(conflict)).when(s3Service).putObjectIfAbsent(eq(FILE_KEY), any(), eq(contentType), eq(pnSsConfig.getBucket().getHotName()));
+
+        //WHEN
+        mockGetDocument(contentType, STAGED, List.of(SIGN_AND_TIMEMARK, lastTransformation));
+        var testMono = transformationService.handleS3Event(record);
+
+        //THEN
+        StepVerifier.create(testMono).expectError(S3Exception.class).verify();
+        verify(s3Service, never()).deleteObjectVersions(anyString(), anyString(), any());
     }
 
     @Test
@@ -526,10 +573,10 @@ class TransformationServiceTest {
             assertEquals(transformations.get(currentIndex + 1), sentMessage.getTransformationType());
 
             // il file non deve essere caricato nel bucket finale (solo alla fine dell'ultima)
-            verify(s3Service, never()).putObject(any(), any(), any(), eq(pnSsConfig.getBucket().getHotName()));
+            verify(s3Service, never()).putObjectIfAbsent(any(), any(), any(), eq(pnSsConfig.getBucket().getHotName()));
         } else {
             // ultima trasformazione: il file deve essere caricato nel bucket finale
-            verify(s3Service, times(1)).putObject(eq(FILE_KEY), any(), eq(contentType), eq(pnSsConfig.getBucket().getHotName()));
+            verify(s3Service, times(1)).putObjectIfAbsent(eq(FILE_KEY), any(), eq(contentType), eq(pnSsConfig.getBucket().getHotName()));
         }
     }
 

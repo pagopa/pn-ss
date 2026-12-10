@@ -229,7 +229,7 @@ public class TransformationService {
                     return s3Service.putObjectIfAbsent(fileKey, fileBytes, contentType, pnSsConfig.getBucket().getHotName())
                             .flatMap(putResponse -> removeObjectFromStagingBucket(fileKey, sourceBucket))
                             .onErrorResume(S3ServiceImpl::isPreconditionFailed, e -> {
-                                log.info("File {} already uploaded to final bucket by a concurrent process, removing from staging", fileKey);
+                                log.debug("File {} already uploaded to final bucket by a concurrent process, removing from staging", fileKey);
                                 return removeObjectFromStagingBucket(fileKey, sourceBucket);
                             });
                 });

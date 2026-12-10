@@ -16,6 +16,8 @@ public interface S3Service {
 
     Mono<PutObjectResponse> putObject(String key, byte[] fileBytes, String contentType, String bucketName);
 
+    Mono<PutObjectResponse> putObjectIfAbsent(String key, byte[] fileBytes, String contentType, String bucketName);
+
     Mono<DeleteObjectResponse> deleteObject(String key, String bucketName);
 
     Mono<RestoreObjectResponse> restoreObject(String key, String bucketName, RestoreRequest restoreRequest);

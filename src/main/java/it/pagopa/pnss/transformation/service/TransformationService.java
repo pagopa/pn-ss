@@ -17,6 +17,7 @@ import it.pagopa.pnss.configurationproperties.PnSsConfig;
 import it.pagopa.pnss.configurationproperties.TransformationProperties;
 import it.pagopa.pnss.transformation.exception.InvalidTransformationStateException;
 import it.pagopa.pnss.transformation.model.dto.S3EventNotificationMessage;
+import it.pagopa.pnss.transformation.service.impl.S3ServiceImpl;
 import it.pagopa.pnss.transformation.utils.TransformationUtils;
 import lombok.CustomLog;
 import org.bouncycastle.cms.CMSException;
@@ -225,8 +226,12 @@ public class TransformationService {
         return s3Service.getObject(fileKey, sourceBucket)
                 .flatMap(responseByte -> {
                     byte[] fileBytes = responseByte.asByteArray();
-                    return s3Service.putObject(fileKey, fileBytes, contentType, pnSsConfig.getBucket().getHotName())
-                            .flatMap(putResponse -> removeObjectFromStagingBucket(fileKey, sourceBucket));
+                    return s3Service.putObjectIfAbsent(fileKey, fileBytes, contentType, pnSsConfig.getBucket().getHotName())
+                            .flatMap(putResponse -> removeObjectFromStagingBucket(fileKey, sourceBucket))
+                            .onErrorResume(S3ServiceImpl::isPreconditionFailed, e -> {
+                                log.debug("File {} already uploaded to final bucket by a concurrent process, removing from staging", fileKey);
+                                return removeObjectFromStagingBucket(fileKey, sourceBucket);
+                            });
                 });
     }
 

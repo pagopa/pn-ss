@@ -5,27 +5,35 @@ import it.pagopa.pnss.configurationproperties.PnSsConfig;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.test.util.ReflectionTestUtils;
 import reactor.test.StepVerifier;
 import reactor.util.retry.RetryBackoffSpec;
 import software.amazon.awssdk.awscore.exception.AwsErrorDetails;
+import software.amazon.awssdk.core.async.AsyncRequestBody;
 import software.amazon.awssdk.core.exception.SdkClientException;
 import software.amazon.awssdk.services.s3.S3AsyncClient;
 import software.amazon.awssdk.services.s3.model.NoSuchKeyException;
 import software.amazon.awssdk.services.s3.model.ObjectLockRetention;
 import software.amazon.awssdk.services.s3.model.ObjectLockRetentionMode;
+import software.amazon.awssdk.services.s3.model.PutObjectRequest;
+import software.amazon.awssdk.services.s3.model.PutObjectResponse;
 import software.amazon.awssdk.services.s3.model.RestoreRequest;
 import software.amazon.awssdk.services.s3.model.S3Exception;
 import software.amazon.awssdk.services.s3.presigner.S3Presigner;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Consumer;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 @ExtendWith(MockitoExtension.class)
@@ -117,6 +125,38 @@ class S3ServiceImplTest {
                 .expectSubscription()
                 .expectErrorMatches(e -> e instanceof S3Exception s3e && s3e.statusCode() == 409)
                 .verify(NO_HANG);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void putObjectIfAbsent_sendsIfNoneMatchHeader() {
+        ArgumentCaptor<Consumer<PutObjectRequest.Builder>> requestCaptor = ArgumentCaptor.forClass(Consumer.class);
+        when(s3AsyncClient.putObject(requestCaptor.capture(), any(AsyncRequestBody.class)))
+                .thenReturn(CompletableFuture.completedFuture(PutObjectResponse.builder().build()));
+
+        StepVerifier.create(s3Service.putObjectIfAbsent(KEY, new byte[10], "application/pdf", BUCKET))
+                .expectNextCount(1)
+                .verifyComplete();
+
+        PutObjectRequest.Builder builder = PutObjectRequest.builder();
+        requestCaptor.getValue().accept(builder);
+        PutObjectRequest request = builder.build();
+        assertEquals(KEY, request.key());
+        assertEquals(BUCKET, request.bucket());
+        assertEquals(List.of("*"), request.overrideConfiguration().orElseThrow().headers().get("If-None-Match"));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void putObjectIfAbsent_whenPreconditionFailed_failsWithoutRetry() {
+        when(s3AsyncClient.putObject(any(Consumer.class), any(AsyncRequestBody.class)))
+                .thenReturn(CompletableFuture.failedFuture(s3Exception(412, "PreconditionFailed")));
+
+        StepVerifier.withVirtualTime(() -> s3Service.putObjectIfAbsent(KEY, new byte[10], "application/pdf", BUCKET))
+                .expectSubscription()
+                .expectErrorMatches(S3ServiceImpl::isPreconditionFailed)
+                .verify(NO_HANG);
+        verify(s3AsyncClient, times(1)).putObject(any(Consumer.class), any(AsyncRequestBody.class));
     }
 
     private static S3Exception s3Exception(int statusCode, String errorCode) {

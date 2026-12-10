@@ -80,6 +80,7 @@ public class LogUtils {
     //S3
     public static final String PRESIGN_PUT_OBJECT = "presignPutObject()";
     public static final String PUT_OBJECT = "putObject()";
+    public static final String PUT_OBJECT_IF_ABSENT = "putObjectIfAbsent()";
     public static final String PUT_OBJECT_RETENTION = "putObjectRetention()";
     public static final String PUT_OBJECT_TAGGING = "putObjectTagging()";
     public static final String GET_OBJECT_TAGGING = "getObjectTagging()";

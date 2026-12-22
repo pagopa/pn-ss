@@ -92,13 +92,27 @@ public class TransformationService {
                             .flatMap(response -> {
                                 Optional<Tag> tagOpt = selectTransformationTag(response.tagSet(), transformations);
                                 if (tagOpt.isEmpty())
-                                    return markInProgressAndPublishTransformationOnQueue(fileKey, sourceBucket, transformations.get(0), docContentType, transformations).then();
+                                    return hasMultipleVersions(fileKey, sourceBucket)
+                                            .flatMap(hasMultipleVersions -> {
+                                                if (Boolean.TRUE.equals(hasMultipleVersions)) {
+                                                    log.debug("Skipping transformation for file {}: object has no transformation tags and multiple versions in staging bucket", fileKey);
+                                                    return Mono.empty();
+                                                }
+                                                return markInProgressAndPublishTransformationOnQueue(fileKey, sourceBucket, transformations.get(0), docContentType, transformations).then();
+                                            });
                                 return  handleObjectTag(fileKey, sourceBucket, tagOpt.get(), transformations, docContentType, document);
                             }).onErrorResume(NoSuchKeyException.class, e -> {
                                 log.info("Ignoring S3 Object Tags Added event for key {} because object no longer exists in staging bucket",fileKey);
                                 return Mono.empty();
                             });
                 });
+    }
+
+    private Mono<Boolean> hasMultipleVersions(String fileKey, String sourceBucket) {
+        return s3Service.listObjectVersions(fileKey, sourceBucket)
+                .map(response -> response.versions().stream()
+                        .filter(version -> version.key().equals(fileKey))
+                        .count() > 1);
     }
 
     private Mono<Void> handleObjectTag(String fileKey, String sourceBucket, Tag tag, List<String> transformations, String docContentType, DocumentResponse document) {

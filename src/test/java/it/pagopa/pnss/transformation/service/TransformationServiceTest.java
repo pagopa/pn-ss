@@ -562,6 +562,125 @@ class TransformationServiceTest {
         assertEquals(TRANSFORMATION_IN_PROGRESS, appliedTags.get(1).value());
     }
 
+    @Test
+    void handleEvent_TransformationOutputWithoutTags_PreviousVersionInProgress_Skip() {
+        String sourceBucket = pnSsConfig.getBucket().getStageName();
+        tagLatestVersion(sourceBucket, Tag.builder().key(TRANSFORMATION_TAG_PREFIX + NORMALIZATION).value(TRANSFORMATION_IN_PROGRESS).build());
+        putObjectInBucket(FILE_KEY, sourceBucket, new byte[20]);
+        mockGetDocument("application/pdf", STAGED, List.of(NORMALIZATION));
+
+        var testMono = transformationService.handleS3Event(createS3Event(OBJECT_CREATED_PUT_EVENT));
+
+        StepVerifier.create(testMono).verifyComplete();
+        verify(s3Service).listObjectVersions(FILE_KEY, sourceBucket);
+        verify(sqsService, never()).send(anyString(), any());
+        verify(s3Service, never()).putObjectTagging(anyString(), anyString(), any());
+    }
+
+    @Test
+    void handleEvent_TransformationOutputWithoutTags_PreviousVersionOk_Skip() {
+        String sourceBucket = pnSsConfig.getBucket().getStageName();
+        tagLatestVersion(sourceBucket, Tag.builder().key(TRANSFORMATION_TAG_PREFIX + NORMALIZATION).value(OK).build());
+        putObjectInBucket(FILE_KEY, sourceBucket, new byte[20]);
+        mockGetDocument("application/pdf", STAGED, List.of(NORMALIZATION));
+
+        var testMono = transformationService.handleS3Event(createS3Event(OBJECT_CREATED_PUT_EVENT));
+
+        StepVerifier.create(testMono).verifyComplete();
+        verify(sqsService, never()).send(anyString(), any());
+        verify(s3Service, never()).putObjectTagging(anyString(), anyString(), any());
+    }
+
+    @Test
+    void handleEvent_TransformationOutputWithoutTags_NotFirstInChain_Skip() {
+        String sourceBucket = pnSsConfig.getBucket().getStageName();
+        tagLatestVersion(sourceBucket,
+                Tag.builder().key(TRANSFORMATION_TAG_PREFIX + RASTERIZATION).value(OK).build(),
+                Tag.builder().key(TRANSFORMATION_TAG_PREFIX + NORMALIZATION).value(TRANSFORMATION_IN_PROGRESS).build());
+        putObjectInBucket(FILE_KEY, sourceBucket, new byte[20]);
+        mockGetDocument("application/pdf", STAGED, List.of(RASTERIZATION, NORMALIZATION));
+
+        var testMono = transformationService.handleS3Event(createS3Event(OBJECT_CREATED_PUT_EVENT));
+
+        StepVerifier.create(testMono).verifyComplete();
+        verify(sqsService, never()).send(anyString(), any());
+        verify(s3Service, never()).putObjectTagging(anyString(), anyString(), any());
+    }
+
+    @Test
+    void handleEvent_NewVersionWithoutTags_MultipleVersionsWithoutTransformationTags_Skip() {
+        String sourceBucket = pnSsConfig.getBucket().getStageName();
+        putObjectInBucket(FILE_KEY, sourceBucket, new byte[20]);
+        mockGetDocument("application/pdf", STAGED, List.of(NORMALIZATION, SIGN));
+
+        var testMono = transformationService.handleS3Event(createS3Event(OBJECT_CREATED_PUT_EVENT));
+
+        StepVerifier.create(testMono).verifyComplete();
+        verify(sqsService, never()).send(anyString(), any());
+        verify(s3Service, never()).putObjectTagging(anyString(), anyString(), any());
+    }
+
+    @Test
+    void handleEvent_FirstUpload_SingleVersion_PublishesFirstTransformation() {
+        String sourceBucket = pnSsConfig.getBucket().getStageName();
+        String contentType = "application/pdf";
+        mockGetDocument(contentType, STAGED, List.of(NORMALIZATION));
+        TransformationMessage expectedMessage = createTransformationMessage(NORMALIZATION, sourceBucket, contentType);
+
+        var testMono = transformationService.handleS3Event(createS3Event(OBJECT_CREATED_PUT_EVENT));
+
+        StepVerifier.create(testMono).verifyComplete();
+        verify(s3Service).listObjectVersions(FILE_KEY, sourceBucket);
+        verify(sqsService).send(any(), eq(expectedMessage));
+    }
+
+    @Test
+    void handleEvent_TransformationOutputWithOkTag_LastTransformation_UploadsToFinalBucket() {
+        String sourceBucket = pnSsConfig.getBucket().getStageName();
+        String contentType = "application/pdf";
+        tagLatestVersion(sourceBucket, Tag.builder().key(TRANSFORMATION_TAG_PREFIX + SIGN).value(TRANSFORMATION_IN_PROGRESS).build());
+        putObjectInBucketWithTags(FILE_KEY, sourceBucket, new byte[20], Tag.builder().key(TRANSFORMATION_TAG_PREFIX + SIGN).value(OK).build());
+        mockGetDocument(contentType, STAGED, List.of(NORMALIZATION, SIGN));
+
+        var testMono = transformationService.handleS3Event(createS3Event(OBJECT_CREATED_PUT_EVENT));
+
+        StepVerifier.create(testMono).verifyComplete();
+        verify(s3Service, times(1)).listObjectVersions(FILE_KEY, sourceBucket);
+        verify(sqsService, never()).send(anyString(), any());
+        verify(s3Service).putObject(eq(FILE_KEY), any(), eq(contentType), eq(pnSsConfig.getBucket().getHotName()));
+    }
+
+    @Test
+    void handleEvent_OkTagOnTransformationOutput_PublishesNextTransformation() {
+        String sourceBucket = pnSsConfig.getBucket().getStageName();
+        String contentType = "application/pdf";
+        tagLatestVersion(sourceBucket, Tag.builder().key(TRANSFORMATION_TAG_PREFIX + NORMALIZATION).value(TRANSFORMATION_IN_PROGRESS).build());
+        putObjectInBucket(FILE_KEY, sourceBucket, new byte[20]);
+        tagLatestVersion(sourceBucket, Tag.builder().key(TRANSFORMATION_TAG_PREFIX + NORMALIZATION).value(OK).build());
+        mockGetDocument(contentType, STAGED, List.of(NORMALIZATION, SIGN));
+        TransformationMessage expectedMessage = createTransformationMessage(SIGN, sourceBucket, contentType);
+
+        var testMono = transformationService.handleS3Event(createS3Event(OBJECT_TAGGING_PUT_EVENT));
+
+        StepVerifier.create(testMono).verifyComplete();
+        verify(s3Service, never()).listObjectVersions(anyString(), anyString());
+        verify(sqsService).send(any(), eq(expectedMessage));
+    }
+
+    private void tagLatestVersion(String bucket, Tag... tags) {
+        s3TestClient.putObjectTagging(builder -> builder.key(FILE_KEY).bucket(bucket).tagging(Tagging.builder().tagSet(tags).build()));
+    }
+
+    private void putObjectInBucketWithTags(String key, String bucketName, byte[] fileBytes, Tag... tags) {
+        s3TestClient.putObject(PutObjectRequest.builder()
+                        .key(key)
+                        .bucket(bucketName)
+                        .contentMD5(new String(Base64.encodeBase64(DigestUtils.md5(fileBytes))))
+                        .tagging(Tagging.builder().tagSet(tags).build())
+                        .expires(Instant.now().plus(Duration.ofDays(1))).build(),
+                RequestBody.fromBytes(fileBytes));
+    }
+
 
 
     private void mockGetObjectTaggingSortedByKey(String bucket, Tag... tags) {
